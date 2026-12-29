@@ -24,6 +24,9 @@ const LIMIT_FAILOVER_WINDOW_MS = 10 * 60 * 1000;
 const LIMIT_BANNER_SELECTORS = [
   '[data-testid="rate-limit-info-banner"]',
   '.rate-limit-info-banner',
+  // 官方「消息中心积分/额度不足」浮层（CreditsInsufficientBarView）：
+  // 同样落在输入框上方、同样走 LIMIT_TEXT_PATTERN 文案判据，限流徽标需要一并覆盖。
+  '.credits-insufficient-bar',
   '.cb-input-banner--error',
   '.cb-input-banner--warning',
   '.cb-queue-banner--full',
@@ -35,6 +38,44 @@ const LIMIT_BANNER_SELECTORS = [
 // 而页面别处（会话标题、正文、粘贴的日志）到处是 429，收进来只会造成误切号。
 const LIMIT_TEXT_PATTERN = /(6004|14012|14014|14018|14019|使用量已超出频率限制|已超出频率限制|超出频率限制|已达今日上限|达到今日上限|使用量已达今日上限|超过当前模型的频率限制|请求过于频繁|使用频率过高|rate limit|usage limit|\bquota\b|消耗积分)/i;
 
+// Windows 5.13.2+ 官方把「使用量已超出频率限制」渲染成消息流里的 assistant 消息
+// （.cr-agent__content[data-assistant-content] > .cr-markdown[data-markdown-content]），
+// 不在 composer 横幅里。这里只提供**独立探针**供限流徽标落库，不改动横幅探针/自动续跑判据。
+const LIMIT_MESSAGE_SELECTORS = [
+  '[data-assistant-content] [data-markdown-content]',
+  '.cr-agent__content [data-markdown-content]',
+  '.cr-agent__content',
+];
+
+// 消息流探针必须用**锚定的官方服务端模板**，不能用泛化的 LIMIT_TEXT_PATTERN：
+// 后者含 6004 / 频率限制 / 消耗积分 等词，会把「正在讨论限流问题的对话正文」
+// 误判成限流事件（实测 5s 一轮反复落库、还从讨论文本里拧出假的 reasonCode=6004）。
+// 官方 displayMsg / i18n 模板全部以这些短句开头，故锚定句首 + 限长 + 排除 code/pre。
+const LIMIT_MESSAGE_STRICT_PATTERN = /^(?:当前(?:免费)?使用量已超出频率限制|使用量超过当前模型的频率限制|您使用.{1,160}?模型的(?:免费额度|用量)已超出频率限制|您的使用量将在\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s*重置|使用量已超出频率限制)/;
+
+function limitMessageProbeExpression() {
+  return '(function(){try{' +
+    'function vis(e){if(!e)return false;' +
+      'if(e.closest&&e.closest(".wbs-root"))return false;' +
+      'if(e.closest&&e.closest(".wbs-toast"))return false;' +
+      'if(e.closest&&e.closest("code,pre,.cr-inline-code"))return false;' +
+      'if(e.querySelector&&e.querySelector("code,pre,.cr-inline-code"))return false;' +
+      'var r=e.getBoundingClientRect();return r.width>0&&r.height>0}' +
+    'var sels=' + JSON.stringify(LIMIT_MESSAGE_SELECTORS) + ';' +
+    'var pat=' + String(LIMIT_MESSAGE_STRICT_PATTERN) + ';' +
+    'var hits=[];var seen=null;' +
+    'for(var i=0;i<sels.length;i++){var list;try{list=document.querySelectorAll(sels[i])}catch(e){continue}' +
+      'for(var j=0;j<list.length;j++){var el=list[j];' +
+        'if(seen&&seen.indexOf(el)>=0)continue;' +
+        'if(!vis(el))continue;' +
+        'var txt=String(el.innerText||el.textContent||"").replace(/[\\s\\u00A0]+/g," ").trim();' +
+        'if(!txt||txt.length>300||!pat.test(txt))continue;' +
+        'if(!seen)seen=[];seen.push(el);' +
+        'hits.push({sel:sels[i],text:txt.slice(0,400)})' +
+      '}}' +
+    'return {ok:true,hit:hits.length>0,count:hits.length,hits:hits.slice(0,4)}' +
+  '}catch(e){return {ok:false,hit:false,error:String(e&&e.message||e)}}})()';
+}
 function limitBannerProbeExpression() {
   return '(function(){try{' +
     'function vis(e){if(!e)return false;' +
@@ -414,10 +455,13 @@ function nearestCreditSegment(account, now) {
 module.exports = {
   LIMIT_FAILOVER_WINDOW_MS,
   LIMIT_BANNER_SELECTORS,
+  LIMIT_MESSAGE_SELECTORS,
+  LIMIT_MESSAGE_STRICT_PATTERN,
   LIMIT_TEXT_PATTERN,
   DEFAULT_CONTINUE_TEXT,
   SNAPSHOT_TAIL,
   limitBannerProbeExpression,
+  limitMessageProbeExpression,
   limitReplyIdleExpression,
   liveModelExpression,
   lastUserTaskTextExpression,

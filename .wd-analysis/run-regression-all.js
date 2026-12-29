@@ -29,7 +29,7 @@ const SUITES = [
   ['test-login-tip-i18n.js', 19],  // 2026-09-21 冲突文案：+1 源码取真身的分叉标题断言
   ['test-space-sort.js', 65],
   ['test-token-stats-attribution.js', 7],
-  ['test-stats-t20-discipline.js', 139],  // 2026-09-23 T23（统计工程纪律五条）+ T20（思考效率与模型性价比）：宁缺勿猜（时间戳不留空回落/派生指标 null 不是 0/undated 台账）+ 只读打开（含写模式反向守卫）+ 只读头尾（单行 JSON 头部探测回归）+ 参数组合报错 + 命中率分母守卫 + 模型归属两路径（歧义/无候选/多模型一律不摊派）+ 三源合成派生口径精确 + credit 只来自权威表（含反向守卫）+ 缓存增量与版本号重建 + daemon/inject/i18n 接线静态守卫
+  ['test-stats-t20-discipline.js', 145],  // 2026-09-23 T23（统计工程纪律五条）+ T20（思考效率与模型性价比）：宁缺勿猜（时间戳不留空回落/派生指标 null 不是 0/undated 台账）+ 只读打开（含写模式反向守卫）+ 只读头尾（单行 JSON 头部探测回归）+ 参数组合报错 + 命中率分母守卫 + 模型归属两路径（歧义/无候选/多模型一律不摊派）+ 三源合成派生口径精确 + credit 只来自权威表（含反向守卫）+ 缓存增量与版本号重建 + daemon/inject/i18n 接线静态守卫
   ['test-scheduled-send.js', 184],
   ['test-schedule-verify.js', 254],
   ['test-archive-isolation.js', 79],  // v1.3.8 归档仅主账号（63）；v1.7.1 补来源②：主账号 archived lineage 在其他账号上的【活行】（不限 status）也纳入清理，修「先取消归档→切号复制→再归档」留下的 completed 副本清不掉（+16）
@@ -63,7 +63,14 @@ const SUITES = [
   ['test-account-health.js', 139],  // v1.4.5 F2：13 层分类顺序（含两条反向对照）+ 三条迁移纪律（不加深 / 取更远者 / 硬不降级）+ A5 分级排除 + A8 双状态位与幂等 + daemon 端点与切片反向守卫 + 面板徽标/i18n/CSS + mac 白名单；2026-09-23 补 E25 传递闭包白名单守卫 +1
   ['test-failover-manual.js', 62],  // F5：手动「换号并续跑」入口 —— markBlocked 三态（缺省零变化 / false 不写限流窗口）+ ports 装配与 core 分居两处（含模块级名字打错的静态守卫）+ 手动路由两个前置刻意不要求且立即 202 + status 透出不带正文 + 面板整句词条与 data-wbs-i18n-skip（数据不被当文案翻）
   ['test-context-audit.js', 59],  // 省 token 吸纳：上下文体检（记忆/skill 体积 + 会话成本形状）—— frontmatter 块标量 / 阈值分级 / 目录树行数真数 / 副本行去重 / sessionRoot 默认值回归（第一版传 home 导致会话维度静默全零）+ daemon 路由只读性静态守卫
-  ['test-context-fix.js', 60],  // 省 token 吸纳（执行侧）：context-fix 只移动不删除 + 认 installed_plugins.json 保留激活版本（不靠目录名猜）+ dryRun 不碰盘 + 幂等 + 未知 fixId 拒绝 + daemon fix 路由只收 fixId 不收路径 + 面板折叠化与体检按钮接线 + B1 交接摘要（buildHandoff 纯函数 + GET /api/handoff 只读）
+  ['test-context-fix.js', 60],  // 省 token 吸纳（执行侧）：context-fix 只移动不删除 + 认 installed_plugins.json 保留激活版本（不靠目录名猜）+ dryRun 不碰盘 + 幂等 + 未知 fixId 拒绝 + daemon fix 路由只收 fixId 不收路径 + 面板折叠化与体检按钮接线 + AI 交接预览及确认生成接线
+  ['test-work-handoff.js', 72],
+  ['test-composer-stats.js', 38],
+  ['test-stream-rate.js', 23],
+  ['test-memory-account-isolation.js', 20],
+  ['test-memory-inheritance.js', 28],
+  ['test-memory-cross-channel.js', 13],  // AI 工作交接：来源隔离、确认快照、模型请求、异常及面板编辑复制
+  ['test-memory-paths.js', 27],  // 两处体检的账号目录、档案范围及旧版兼容
   ['test-memory-governance.js', 106],  // B2 记忆治理巡检：三层分层判据（云端/用户级/工作区/日档）+ 四类错层假阳性必须被排掉（中缀路径 / HTTP 路由 / 通配 / `..`）+ 死指针只认反引号路径且排占位符 + **只提醒不自动改写**（fix.kind 恒为 paste、counts.autoFixable 恒为 0、无 /api/memory-audit/fix 路由）+ mac 白名单两处 + CRLF 纪律
   ['test-structured-error.js', 102],  // F2 第二期（渲染层结构化错误）+ A3（模型级冷却）：形状无关扫描（多字段容错/不误报/循环与深度安全）+ 合成观测「无信号时与 F2 之前逐字相同」+ CDP 表达式自包含且伪页面真跑（幂等/抗 adapter 重建/sink 不外抛/环上限）+ isUsableForFailover 第 4 参 modelId（不传零变化）+ pickFailoverTarget 透传 + 切片反向守卫 + mac 白名单
   ['test-usage-unified-credit.js', 52],  // 2026-09-23 统一用量看板积分口径：同 id 只计一次（含旧实现 3× 对照）+ 权威源 credit_usage_records 三维聚合 + 兜底去重 + 窗口过滤 + 看板模板占位符/转义/内联脚本可解析 + daemon queryCredit 接线与「分子分母同区间」守卫；同日补 F 组（会话排行标题装配）：来源标注不留空白 + 第三方已给标题**也要脱敏**（官方自动标题＝首条提问截断）+ 血缘接回原始 id（缺 sessionIndex 就接不回）+ 查不到留空计 unresolved 不编造 + 快照只收非空真标题
@@ -74,8 +81,13 @@ const SUITES = [
   ['test-api-gateway.js', 137],  // 2026-09-30 反代网关集成（sidecar）：checksums 解析 + 凭证桥（毫秒→秒/realm 推断/缺字段拒绝/uid 清洗防穿越）+ config 三条安全默认（listen 锁回环 / api_key 非空强制 / 定时任务全关）+ 纯 JS zip 自解压（stored+deflate / zip slip 拒绝 / 非法压缩法拒绝 / 真实官方包 sha256 与 checksums 一致且解出 PE 头）+ 状态不落 api_key + 目录布局 + 模型闭环（id/name 加前缀让同名共存 / 重复注册幂等 / 裸 id 撞车由 occupied 保护 / 撤销后用户条目逐字节恢复 / 接线 bili 后剥包裹前缀再判同源（否则 5 条已注册全判 absent、应用时多造一份副本））
   ['test-switch-presync.js', 73],
   ['test-switch-hang-recovery.js', 46],  // 2026-12-15 切号卡死→闸门永久占用：CDP 协议层超时/断连 reject + 闸门 token 陈旧自愈 + 取消即释放 + runner 泄漏
-  ['test-official-auth-mirror.js', 15],  // 2026-12-16 官方 5.13.1 认证迁移到 ~/.workbuddy/auth：切号镜像原始字节 + 未迁移不误写 + 失败不假绿
+  ['test-official-auth-mirror.js', 11],  // 2026-12-16 官方 5.13.1 认证迁移到 ~/.workbuddy/auth：切号镜像原始字节 + 未迁移不误写 + 失败不假绿
   ['test-official-auth-reverse.js', 28],  // 2026-12-20 根治面板误报「登录身份过期」：官方新路径→插件旧路径/备份反向对齐，字节一致/0600/清 logged-out + 未迁移/uid 守卫/新鲜度/幂等 + daemon 五处接线
+  ['test-official-auth-migration.js', 24],
+  ['test-relaunch-auth-guard.js', 15],
+  ['test-release-script-consistency.js', 11],
+  ['test-model-limit-reporting.js', 30],  // 2026-12-29 模型限流徽标上报：码表单一真源 + 6000/140xx 上报 + 弹窗/横幅轮询 + 消息流严格模板
+  ['test-model-limit-transcript.js', 14],  // 2026-12-29 原生转录回填：结构化 6004/6000/140xx + 六码并集 + 宁缺勿猜（拒绝 lastModel 跨链猜测）+ originSessionId 跨账号隔离
   ['test-account-activate.js', 20],  // 2026-12-15 连续登录自动补活跃：account.activate op 真跑 + 路由/端口共用实现 + 内置任务安装与 i18n
   ['test-skill-refs.js', 11],
   ['test-audit-fixes.js', 21],
@@ -98,7 +110,7 @@ const SUITES = [
   ['test-codebuddy-native.js', 7],  // 阶段① 地基：CodeBuddy 原生登录态替换（经 CDP 找 ipcMain auth handler，不 patch app.asar、不伪造 renderer 状态）
   ['test-sidebar-ad-guard.js', 25],  // 2026-10-21 侧栏运营位（积分包/成长活动轮播）常驻清理器：[A] 注入位置与幂等（重注入必须停掉旧 setInterval）· [B] ⭐ 必须发完整 pointerdown→mousedown→pointerup→mouseup→click（简化序列静默失效）· [C] 不可见不扫 / 恢复可见立刻扫 / 点不掉兜底隐藏宿主 / slot 换内容要还原 / CodeBuddy 早退 · [D] 语法 + 纯 CRLF
   ['test-codebuddy-daemon-wiring.js', 49],  // 阶段②③ 接缝（静态，因为真的读写要跑起客户端）：[A] 模块装配（sessionSync 必须 let）· [B] 会话库读写走 CODEBUDDY_SESSIONS 且旧手工正则嗅探已清除 · [C] Token 统计带历史树清单与兄弟 profile 隔离、思考效率页保持关闭 · [D] 注入层（selectIdeTargets / 只认 agentManager 的主连接 / binding 通道 / TrustedTypes bootstrap + 四处 innerHTML 重写 / injectWidget 必须 async · [E] inject 侧面板适配（mountPersistentOverlay / 浅色外观 / apiTransport=cdp 走 binding 桥 / nativeComposer 图标与配色 / CAPS.appName 的门控前置）· [E18–E22] daemon 侧发送路径按 profile 拼分支（声明必须在 sendExpr 之前）+ 改派发 click
-  // 2026-10-01 官方 5.7.3 定时任务「融合」：只读官方 automations 表（硬约束：全仓无写操作）/ 时间戳单位按数量级判别（created_at 秒 vs next_run_at 毫秒）/ 冲突检测只判 daily / 面板引导 + i18n 整句入典 / 活体验证 nextSlot 年份合理  // 2026-10-01 全面审查 4 项修复：复制跳过特殊文件（含「必须放行符号链接」的回归守卫）/ cloud-ghosts 日志澄清（含 D12 契约反向守卫）/ 渲染层错误记录兜底（行为级验证不再出现 error: null）/ 代码索引覆盖扩容 4→10  // 2026-10-01 知识页「自愈」守卫：文件引用存在性 + 行号越界 + 反查表章节验真（借鉴 Hindsight Knowledge Pages 的 self-healing）  // 2026-09-30 切号「预同步+进度弹窗」：core 顺序重排（预同步先于切号 / 失败中止整轮不走 per-round catch / 可选端口守卫保证既有切片套件逐字等价 / 切片沙箱零标识符泄漏）+ 弹窗阶段机（惰性过期 / 取消复用既有中止机制 / 未活跃过不凭空造弹窗）+ 「只等 meta 阶段」判据 + 路由与 UI 静态守卫
+  // 2026-10-01 官方 5.7.3 定时任务「融合」：只读官方 automations 表（硬约束：全仓无写操作）/ 时间戳单位按数量级判别（created_at 秒 vs next_run_at 毫秒）/ 冲突检测只判 daily / 面板引导 + i18n 整句入典 / 活体验证 nextSlot 年份合理  // 2026-10-01 全面审查 4 项修复：复制跳过特殊文件（含「必须放行符号链接」的回归守卫）/ cloud-ghosts 日志澄清（含 D12 契约反向守卫）/ 渲染层错误记录兜底（行为级验证不再出现 error: null）/ 代码索引覆盖扩容 4→10  // 2026-10-01 知识页「自愈」守卫：文件引用存在性 + 行号越界 + 反查表章节验真（自愈一致性检查）  // 2026-09-30 切号「预同步+进度弹窗」：core 顺序重排（预同步先于切号 / 失败中止整轮不走 per-round catch / 可选端口守卫保证既有切片套件逐字等价 / 切片沙箱零标识符泄漏）+ 弹窗阶段机（惰性过期 / 取消复用既有中止机制 / 未活跃过不凭空造弹窗）+ 「只等 meta 阶段」判据 + 路由与 UI 静态守卫
   ['test-workbuddy-launch-env.js', 43],  // 上游 1.2.16 / #424：客户端「一重启就自动升级、不装完不让开窗」——官方 Windows updater 会在检查 feed 前恢复缓存的 Setup.exe，只钉 URL 拦不住；2026-10-28 又发现钉官方域等于照常查更新，改成指到本机 /v2/update（永远 204）+ 关掉开机静默装。A 纯函数（TEMP/TMP 隔离到 <dataDir>/client-tmp/<id> 且真建目录 / 不套娃 / CN 与 intl 各自都静音到 loopback / 配置目录与数据目录名 / 非 win32、codebuddy、customTarget 一律原样 / 路径非绝对时 throw 而不是静默不隔离 / 小写 temp 别名必须清 / 不 mutate 入参 / 保留无关变量）· B win-launcher 接线（引入 / launchWorkBuddy 走 getWorkBuddyLaunchEnv / 旧的「只补 CDP 变量」内联写法已清除 / environment 分支仍在）· C daemon 接线（relaunchWorkBuddy 同步接线 + 裸 process.env 副本已清除 + windowsHide:false 修「重启后只剩托盘」）· B 新增：静音端点读 ui-port.json 端口 / 缺失或损坏退兜底 / app-config 写 startupForceAutoUpdate=false 且保留其它键 / 幂等 / daemon 真有 204 路由 · G 策略开关（默认静音/关掉恢复官方域/坏文件退静音/mute 非布尔不认/恢复时删 app-config 键/原子写/daemon 接口+启动套用/漏导出守卫/增强页开关与两步重启/不用 window.confirm）· D 打包白名单两处 + 纯 CRLF
   ['test-client-tmp-cleanup.js', 25],  // client-tmp 回收（TEMP 隔离的配套）：A 盘点 13（超龄入选 / 新鲜保留 / 目录按自身 mtime / 含子目录体积 / root 缺失与相对路径一律空计划 / maxEntries 截断 / 自定义保留期 / 符号链接只删链接 / isInside 拒同名前缀）· B 执行 6（dryRun 不动盘 / 真删文件与目录 / 新鲜文件留下 / EBUSY 计入 failed 不抛 / 只删盘点清单里的路径）· C daemon 接线 5（require / 启动一次 / 24h / timer.unref / root 取 clientTmpRoot(DATA_DIR)）· D 纯 CRLF + mac 白名单两处
   ['test-token-persist-encrypted.js', 22],  // 上游 1.2.18：加密态账号「刷新成功但存不进文件」（旧行为=只丢内存+日志「仅保存在内存」，daemon 一重启就退回旧 token）。A 加密写回语义 4（无加密模板直接拒绝 / 解密→改→加密→再解密逐字段一致 / 写回仍是密态且不含明文 / 加解密共用同一 AAD）· B lib 结构 5（AAD 抽出 / setAAD 复用 / 写前先验证原信封可解 / 凭据白名单只封这几个 / 已导出）· C daemon 落盘 12（persistRefreshedAccount 定义 / ⭐ 双 CAS：签名 + 全文比对 / 加密态按原信封重加而非写明文 / wx 独占临时文件 + rename / 失败日志不带异常原文 / ⭐ 刷新前预检可写性否则 encrypt-account-unavailable 不刷 / pendingPersistence 标记 + 补写路径 / 旧「仅保存在内存」与旧 read-failed 拼消息已清除）· D 两个文件仍纯 CRLF。⚠️ A2–A4 依赖本机存在加密态账号备份，缺失时 skip 3 条（pass 变 19）
@@ -193,14 +205,14 @@ const SUITES = [
   ['test-pages-surface-dom.js', 2],
   ['test-panel-quick-dom.js', 1],
   ['test-panel-visual-refactor.js', 343],
-  ['test-side-gateway-ui.js', 1],
+  ['test-side-gateway-ui.js', 19],
   ['test-theme-restart-persistence.js', 8],
   ['test-theme-switch-isolation.js', 14],
   ['test-token-relay-thinking.js', 15],
   ['test-wallpaper-performance.js', 3],
   ['test-windows-client-compat.js', 61],
   ['test-relaunch-ports.js', 12],  // #4 窗口恢复、辅助进程与 #5 端口回退
-  ['test-thinking-jsonl-compat.js', 32],
+  ['test-thinking-jsonl-compat.js', 34],
   ['test-memory-extract-fallback.js', 21],
   ['test-wb-versioned-key-candidates.js', 13],
   ['test-update-download-mirror.js', 60],
