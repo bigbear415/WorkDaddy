@@ -101,6 +101,8 @@ const {
   currentAuthFile,
   resolveCurrentAuth,
   resolveLogoutAuth,
+  prepareAuthBeforeClientLaunch,
+  syncMacDevAuthMirror,
   defaultDataDir,
   logFile,
   ensureDirs,
@@ -188,6 +190,8 @@ const {
   authStoragePaths,
   writeLogoutMarker,
 } = require('./lib.js');
+const accountPrefSync = require('./account-pref-sync.js');
+const selfRepairGuide = require('./self-repair-guide.js');
 const libExports = require('./lib.js');
 const { createThirdPartyImport } = require('./third-party-models.js');
 const { fetchRelayModels, applyRelayModels } = require('./token-relay.js');
@@ -233,6 +237,7 @@ const {
 const {
   captureException,
   captureMessage,
+  redactText,
   setTelemetryEnabled,
   telemetryEnabled,
   telemetryEnvironmentOverride,
@@ -881,7 +886,7 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 //         CIM 查询加 -Filter 服务端过滤、周期性刷新 5s→15s）与 **1.2.41 失效卷保护**（会话工作目录巡检
 //         跳过卷已不存在的 cwd，同卷根只提示一次）；1.2.42–1.2.46 的「同步个性化」（persona 共享）
 //         **明确不吸纳**（用户判定对自己没用）。
-const DAEMON_VERSION = '2.0.5';
+const DAEMON_VERSION = '2.0.7';
 // 上游源码用内部构建号（1.2.42/1.2.59 这类），安装包在打包时改写成宣传版本号（1.2.5）。
 // 本机 fork 用自己的修改版版本号（当前 1.8.x = 上游 1.2.6 基线 + 本地增强），否则更新检查会误判。
 // 1.5.0-b：省 token 专项批次 —— 账号页通用折叠卡片（自动切换 / 换号续跑 / 上下文体检三卡默认收起，
@@ -896,7 +901,7 @@ const DAEMON_VERSION = '2.0.5';
 //         删不存在的 id 不抛异常、返回 undefined（原先抛 4002 conversation not found；detail 仍抛）。
 //         ⇒ summarizePurgeRun().deleted 的口径是「云端接受的删除请求数」，不是「确实删掉的条数」；
 //         真实调用方只喂已探测为 exists 的 id（plan.current）或走 all:true 重算，故用户可达路径上计数准确。
-const DAEMON_BUILD_ID = 'release-2.0.5-20261227-win-auth-wmclose-ci-r1';
+const DAEMON_BUILD_ID = 'release-2.0.7-20261230-workbuddy-5142-adapt-r1';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -2822,6 +2827,10 @@ function alignOfficialAuthStore(reason) {
     if (r && r.synced) changed = true;
   }
   if (!changed) return { changed: false, reason: reason, results: results };
+  try {
+    const auth = libExports.AUTH_FILE;
+    if (IS_MAC && auth && fs.existsSync(auth)) syncMacDevAuthMirror(auth, fs.readFileSync(auth), log);
+  } catch (_) {}
   try { backupAuthRuntimeCache.delete(expectedUid); } catch (_) {}
   try {
     recoverAccountHealthAfterReauth(expectedUid, 'official-auth-align', { clearFailedCheckin: true });
@@ -4050,6 +4059,203 @@ function plannedRelaunchDevMode() {
 // 已写登录文件但尚未重启生效的目标账号（覆盖 reload=false 后续手动重启场景）；logout/完成重启时清空。
 let pendingRelaunchAuth = null;
 
+// 免重启切号前停止当前正在生成的回复/工具轮并等正文落盘稳定（仅手动切号且开启免重启时调用）。
+// 原因：Page.navigate 只刷新页面、不退出 WorkBuddy 主进程，内存里未跑完的 agent 轮次或排队消息
+// 可能在切到目标账号后继续往副本会话写文件（实测在 B 副本产生独有分支，触发 mtime 双向冲突自锁）。
+function buildFastSwitchStopExpr() {
+  return `(function () {
+    var sr = null;
+    try { if (window.__wbsStreamRate && typeof window.__wbsStreamRate.status === 'function') sr = window.__wbsStreamRate.status(); } catch (_) {}
+    var streaming = !!(sr && sr.streaming);
+    var convId = '';
+    try { convId = String((window.__wbsAdapter && window.__wbsAdapter.currentActiveSessionId) || (sr && sr.convId) || ''); } catch (_) {}
+    var clicked = false;
+    try {
+      var btns = document.querySelectorAll('button.cr-send-button');
+      for (var i = 0; i < btns.length; i++) {
+        var b = btns[i];
+        if (b.getAttribute('aria-label') !== '停止') continue;
+        var r = b.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && !b.disabled) { b.click(); clicked = true; break; }
+      }
+    } catch (_) {}
+    return { clicked: clicked, streaming: streaming, convId: convId };
+  })()`;
+}
+
+async function stopActiveGenerationBeforeFastSwitch(options = {}) {
+  const nowFn = typeof options.now === 'function' ? options.now : Date.now;
+  const sleepFn = typeof options.sleep === 'function' ? options.sleep : sleep;
+  const mtimeFn = typeof options.mtimeFn === 'function' ? options.mtimeFn : (id) => sessionBodyMtime(PROFILE.dataRoot, id);
+  const evalFn = typeof options.evalFn === 'function' ? options.evalFn : (expr) => runCdpExpression(expr, { awaitPromise: false });
+  const budgetMs = Number(options.budgetMs) > 0 ? Number(options.budgetMs) : 8000;
+  const t0 = nowFn();
+  const deadline = t0 + budgetMs;
+  if (!cdp || !cdp.connected) return { ok: true, skipped: true, reason: 'cdp-offline' };
+
+  let clickedAny = false;
+  let sawActive = false;
+  let convId = '';
+  let lastClickAt = -99999;
+  while (nowFn() < deadline - 900) {
+    let st = null;
+    try {
+      st = await withAccountPrefTimeout(evalFn(buildFastSwitchStopExpr()), 2000, '停止当前生成检查');
+    } catch (err) {
+      log('[switch] 切号前停止生成探测异常: ' + String((err && err.message) || err).slice(0, 120));
+      break;
+    }
+    if (!st) break;
+    if (st.convId) convId = String(st.convId);
+    if (st.streaming) sawActive = true;
+    if (st.clicked) {
+      clickedAny = true;
+      sawActive = true;
+      lastClickAt = nowFn();
+    }
+    // 已没有可见「停止」按钮，且状态条不在流式态 ⇒ 进入文件落盘稳定性确认
+    if (!st.clicked && !st.streaming) {
+      if (!convId) {
+        if (!sawActive) return { ok: true, stopped: false, waitedMs: nowFn() - t0 };
+        await sleepFn(500);
+        return { ok: true, stopped: clickedAny, convId: '', waitedMs: nowFn() - t0 };
+      }
+      const m1 = mtimeFn(convId);
+      await sleepFn(450);
+      const m2 = mtimeFn(convId);
+      if (m1 === m2) {
+        if (sawActive) log('[switch] 切号前已停止当前生成并确认正文落盘稳定（耗时 ' + (nowFn() - t0) + 'ms）');
+        return { ok: true, stopped: clickedAny, convId, waitedMs: nowFn() - t0 };
+      }
+    }
+    // 若按钮仍在但一直没点中（如 disabled），距上次点击超过 900ms 再尝试一次
+    await sleepFn(Math.max(250, nowFn() - lastClickAt < 900 ? 300 : 250));
+  }
+  log('[switch] 切号前停止生成等待超时（' + (nowFn() - t0) + 'ms，继续切号流程）');
+  return { ok: false, stopped: clickedAny, convId, waitedMs: nowFn() - t0 };
+}
+
+// 「快照导航免重启」实验开关（默认关闭）：手动切号先换带目标 accountSnapshot 的 URL 导航，
+// 并轮询页面内 wb.account.profile().uid 确认目标账号真的生效；超时或失败回退退出重启。
+function fastSwitchConfigPath() { return path.join(DATA_DIR, 'fast-switch.json'); }
+
+function readFastSwitchConfig() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(fastSwitchConfigPath(), 'utf8'));
+    return { enabled: !!(raw && raw.enabled === true) };
+  } catch (_) {
+    return { enabled: false };
+  }
+}
+
+function writeFastSwitchConfig(enabled) {
+  const next = { enabled: enabled === true, updatedAt: Date.now() };
+  replaceFileWithRetry(fastSwitchConfigPath(), JSON.stringify(next) + '\n', 0o600);
+  return next;
+}
+
+function buildTargetAccountSnapshotFromDisk(targetUid) {
+  const authPath = currentAuthFile();
+  if (!authPath || !fs.existsSync(authPath)) throw new Error('目标登录文件不存在');
+  const parsed = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(authPath, 'utf8')));
+  const acct = parsed && (parsed.account || (Array.isArray(parsed.accounts) && parsed.accounts[0]));
+  if (!acct || String(acct.uid || '') !== String(targetUid || '')) throw new Error('登录文件账号与目标 uid 不一致');
+  return {
+    version: 1,
+    uid: String(acct.uid),
+    nickname: wdCompatText(acct.nickname) || String(acct.uid),
+    type: String(acct.type || 'personal'),
+    editionType: String(acct.editionType || 'free'),
+    avatarUrl: typeof acct.avatarUrl === 'string' ? acct.avatarUrl : '',
+    isAdmin: acct.isAdmin === true,
+    oneidAccountId: String(acct.oneidAccountId || ''),
+    showDefaultPermission: acct.showDefaultPermission !== false,
+    savedAt: Date.now(),
+  };
+}
+
+function buildRepairNavUrlExpression(targetUid, snapshot) {
+  const encodedSnapshot = encodeURIComponent(JSON.stringify(snapshot || {}));
+  const embed = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
+  return `(function () {
+    var TARGET_UID = ${embed(String(targetUid || ''))};
+    var ENCODED = ${embed(encodedSnapshot)};
+    var INIT_PATH = location.pathname;
+    var timers = [];
+    function fix() {
+      try {
+        if (location.pathname !== INIT_PATH) return false;
+        var u = new URL(location.href);
+        var raw = u.searchParams.get('accountSnapshot') || '';
+        var decoded = raw;
+        try { decoded = decodeURIComponent(raw); } catch (_) {}
+        if (decoded.indexOf(TARGET_UID) !== -1) return true;
+        u.searchParams.set('accountSnapshot', ENCODED);
+        history.replaceState(history.state, document.title, u.href);
+        return true;
+      } catch (_) { return false; }
+    }
+    var firstOk = fix();
+    [2000, 6000, 15000].forEach(function (ms) { timers.push(setTimeout(fix, ms)); });
+    return { ok: firstOk };
+  })()`;
+}
+
+async function navigateWorkBuddyForAccountSwitch(targetUid) {
+  if (!cdp || !cdp.connected) throw new Error('CDP 未连接，不能免重启导航');
+  const target = String(targetUid || '').trim();
+  if (!target) throw new Error('目标 uid 为空');
+  const snapshot = buildTargetAccountSnapshotFromDisk(target);
+  // 同步写磁盘快照文件，与退出重启路径保持一致，避免主进程后续读到旧缓存。
+  const userDataDir = String(process.env.WORKBUDDY_CONFIG_DIR || '').trim()
+    || path.join(os.homedir(), String(process.env.WORKBUDDY_DATA_FOLDER_NAME || '.workbuddy').trim());
+  const snapshotFile = path.join(userDataDir, 'storage', 'skeleton', 'account-snapshot.json');
+  fs.mkdirSync(path.dirname(snapshotFile), { recursive: true });
+  const temp = snapshotFile + '.wbswitch.tmp';
+  fs.writeFileSync(temp, JSON.stringify({ primary: snapshot }), { mode: 0o600 });
+  fs.renameSync(temp, snapshotFile);
+
+  const href = await withAccountPrefTimeout(runCdpExpression('location.href', { awaitPromise: false }), 3000, '读取当前页面地址');
+  if (typeof href !== 'string' || !/^https?:|^file:/i.test(href)) throw new Error('页面地址不可用');
+  const url = new URL(href);
+  // 旧 wbSeedToken 绑定了切换前的官方路由种子状态，SPA 挂载后会按旧种子把地址栏 accountSnapshot 改回旧账号；
+  // 重新生成全新种子，并让 replaceState 延迟兜底把 accountSnapshot 稳定在目标账号快照上。
+  url.searchParams.set('wbSeedToken', crypto.randomBytes(16).toString('hex'));
+  url.searchParams.set('accountSnapshot', encodeURIComponent(JSON.stringify(snapshot)));
+  log('[switch] 尝试免重启快照导航（实验开关开启）');
+  const nav = await withAccountPrefTimeout(cdpSend('Page.navigate', { url: url.href }), 8000, '快照导航');
+  if (nav && nav.errorText) throw new Error('导航失败: ' + String(nav.errorText).slice(0, 80));
+
+  // 给页面导航与上下文重建留出宽限期，再轮询验证真实账号身份（而不是只看 URL 参数）。
+  const verifyDeadline = Date.now() + 12000;
+  while (Date.now() < verifyDeadline) {
+    await sleep(500);
+    try {
+      const response = await withAccountPrefTimeout(cdpSend('Runtime.evaluate', {
+        expression: `(async function(){ try { if (globalThis.wb && wb.account && typeof wb.account.profile === 'function') { var p = await wb.account.profile(); return p && p.uid ? String(p.uid) : ''; } } catch (_) {} return ''; })()`,
+        awaitPromise: true, returnByValue: true,
+      }), 2500, '核验当前账号');
+      const uid = response && response.result && typeof response.result.value === 'string' ? response.result.value : '';
+      if (uid === target) {
+        pendingRelaunchAuth = null;
+        // 修正地址栏 accountSnapshot（保留官方双编码格式），并调度延迟检查抵御 SPA 路由晚到的 URL 回写；
+        // 全部在页面内执行，不阻塞切号返回，失败也不回退重启。
+        try {
+          await withAccountPrefTimeout(cdpSend('Runtime.evaluate', {
+            expression: buildRepairNavUrlExpression(target, snapshot),
+            awaitPromise: false, returnByValue: true,
+          }), 2500, '修正地址栏账号快照');
+        } catch (_) {}
+        log('[switch] 免重启快照导航生效，未退出进程（地址栏快照已对齐）');
+        return { ok: true, mode: 'navigate' };
+      }
+    } catch (_) {
+      // 页面正在重建上下文，继续轮询到截止时间
+    }
+  }
+  throw new Error('导航后 12 秒内未确认目标账号生效');
+}
+
 async function restartWorkBuddyForAccountSwitch(targetUid) {
   // launcher 检测到 CDP 在线时只做幂等注入，不会重启；必须先显式退出。
   // 登录文件与首屏快照都放在**确认旧进程退出之后**再写：优雅退出时客户端会用内存中的旧身份
@@ -4771,9 +4977,43 @@ function resolveLinuxLaunchTarget() {
   return bin ? { command: bin, viaLauncher: false } : null;
 }
 
+/**
+ * macOS 上 WorkBuddy 5.14.1+ 启动早期会剥离 --remote-debugging-port 等调试开关，
+ * 仅当 NODE_ENV=development 时才按 WORKBUDDY_REMOTE_DEBUGGING_PORT 放行 CDP
+ * （并自动补齐 remote-allow-origins）。与 Ghost64847/WorkDaddy 的 Windows 修复同源。
+ */
+function macWorkBuddyNeedsCdpDevEnv(binary) {
+  if (process.platform !== 'darwin') return false;
+  const app = /^(.*)\/Contents\/MacOS\/[^/]+$/.exec(String(binary || '').replace(/\/+$/, ''));
+  if (!app) return false;
+  let ver = '';
+  try {
+    const { execFileSync } = require('child_process');
+    ver = String(execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', path.join(app[1], 'Contents/Info.plist')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+  } catch (_) { return false; }
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(ver);
+  if (!m) return false;
+  const [major, minor, patch] = m.slice(1).map(Number);
+  return major > 5 || (major === 5 && (minor > 14 || (minor === 14 && patch >= 1)));
+}
+
+function macWorkBuddyCdpLaunchEnv(binary, port, baseEnv = process.env) {
+  const env = { ...baseEnv };
+  if (!macWorkBuddyNeedsCdpDevEnv(binary)) return env;
+  env.NODE_ENV = 'development';
+  env.WORKBUDDY_REMOTE_DEBUGGING_PORT = String(port);
+  // 与 macOS dev 模式客户端统一读 -dev.info（由 launcher/daemon 持续镜像普通登录文件）
+  const authFile = path.join(os.homedir(), '.workbuddy', 'auth', 'workbuddy-desktop-dev.info');
+  if (PROFILE.id === 'workbuddy-cn' && fs.existsSync(authFile)) env.CODEBUDDY_AUTH_FILE_PATH = authFile;
+  return env;
+}
+
 /** 重新启动 WorkBuddy：macOS 优先走 WorkDaddy.app launcher；Windows 直接带 CDP 参数重启 exe */
 function relaunchWorkBuddy() {
   return (async () => {
+    // 任何拉起路径都先同步 dev 登录位（旧用户升级上来时 -dev.info 可能尚不存在）
+    try { prepareAuthBeforeClientLaunch(DATA_DIR, log); }
+    catch (e) { log(`[auth] 重启前登录态预同步异常: ${e.message}`); }
     const port = await selectCdpPort(log);
     // Linux 与 Windows 都支持「直接带 --remote-debugging-port 启动主程序」；
     // 只有 macOS 因为 .app 包与登录自启的限制才需要绕道 WorkDaddy.app launcher。
@@ -4832,9 +5072,12 @@ function relaunchWorkBuddy() {
       throw new Error(`未找到 WorkBuddy 可执行文件: ${WORKBUDDY_BINARY}`);
     }
     log(`[logout] 未找到 WorkDaddy.app，直接重新启动 WorkBuddy（带 CDP 端口 ${port}）`);
+    const childEnv = macWorkBuddyCdpLaunchEnv(WORKBUDDY_BINARY, port, process.env);
+    if (childEnv.NODE_ENV === 'development') log(`[logout] WorkBuddy 5.14.1+，启用开发开关模式放行 CDP=${port}`);
     const child = spawn(WORKBUDDY_BINARY, [`--remote-debugging-port=${port}`, ...(PROFILE.nativeDebugPort ? [`--inspect=127.0.0.1:${PROFILE.nativeDebugPort}`] : [])], {
       detached: true,
       stdio: 'ignore',
+      env: childEnv,
     });
     await new Promise((resolve, reject) => {
       child.once('error', reject);
@@ -5140,7 +5383,10 @@ async function automationDomAction(op, locator, detail) {
   return { ok: true };
 }
 async function automationHttpRequest(request, account) {
-  const url = new URL(String(request.url || ''));
+  // workdaddy.local 是本机后台内部别名：避免端口回退或用户改端口后写死 47832 导致内置自检任务打错地址。
+  const rawRequestUrl = String(request.url || '');
+  const resolvedUrl = rawRequestUrl.startsWith('http://workdaddy.local/') ? ('http://127.0.0.1:' + ACTUAL_PORT + '/' + rawRequestUrl.slice('http://workdaddy.local/'.length)) : rawRequestUrl;
+  const url = new URL(resolvedUrl);
   if (!/^https?:$/.test(url.protocol)) throw new Error('HTTP URL 仅支持 http(s)');
   if (request.query && typeof request.query === 'object') Object.keys(request.query).forEach((key) => url.searchParams.set(key, String(request.query[key])));
   const headers = {};
@@ -6866,6 +7112,87 @@ function startIdleSwitchbackTicker() {
   return boot;
 }
 
+let lastAccountSwitchMode = '';
+let pendingAccountPrefSync = null;
+
+function withAccountPrefTimeout(promise, ms, label) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(label + '超时')), ms);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+async function captureAccountPrefSyncSnapshot(sourceUid, targetUid) {
+  pendingAccountPrefSync = null;
+  const source = String(sourceUid || '').trim();
+  const target = String(targetUid || '').trim();
+  if (!source || !target || source === target) return false;
+  if (!accountPrefSync.readConfig(DATA_DIR).enabled) return false;
+  if (!cdp || !cdp.connected) return false;
+  try {
+    const raw = await withAccountPrefTimeout(
+      runCdpExpression(accountPrefSync.buildSnapshotExpression(source), { awaitPromise: true }),
+      4000, '读取源账号偏好'
+    );
+    if (!raw || raw.ok !== true) {
+      log('[account-pref] 切号前偏好读取跳过: ' + String((raw && raw.reason) || 'unknown'));
+      return false;
+    }
+    const snapshot = accountPrefSync.sanitizeSnapshot(raw, target);
+    if (!snapshot.prefs.length && !snapshot.localEntries.length) {
+      log('[account-pref] 源账号没有显式默认模型/思考强度偏好，无需同步');
+      return false;
+    }
+    // 目标后缀 localStorage 属于目标账号私有键，切号前预写不会触碰源账号当前配置，
+    // 且目标首屏 hydrate 时即可直接读到（不依赖刷新后时序）。
+    if (snapshot.localEntries.length && cdp && cdp.connected) {
+      try {
+        await withAccountPrefTimeout(
+          runCdpExpression(accountPrefSync.buildPreWriteLocalExpression(snapshot.localEntries), { awaitPromise: false }),
+          2000, '预写目标账号模型偏好'
+        );
+      } catch (preErr) {
+        log('[account-pref] 预写目标 localStorage 跳过（切号后仍会重试写入）: ' + String((preErr && preErr.message) || preErr));
+      }
+    }
+    pendingAccountPrefSync = { targetUid: target, snapshot, at: Date.now() };
+    log('[account-pref] 已抓取源账号偏好 prefs=' + snapshot.prefs.length + ' local=' + snapshot.localEntries.length);
+    return true;
+  } catch (error) {
+    log('[account-pref] 抓取失败（不影响切号）: ' + String((error && error.message) || error));
+    return false;
+  }
+}
+
+async function applyAccountPrefSyncAfterSwitch(targetUid, triggerLabel) {
+  const pending = pendingAccountPrefSync;
+  pendingAccountPrefSync = null;
+  if (!pending || String(pending.targetUid) !== String(targetUid || '')) return { ok: true, skipped: true, reason: 'no-pending' };
+  if (!pending.snapshot.prefs.length) {
+    log('[account-pref] 切号后同步(' + String(triggerLabel || '') + '): 模型与思考强度 localStorage 已在切号前预写 ' + pending.snapshot.localEntries.length + ' 项（无面板 prefs 需写入）');
+    return { ok: true, skipped: true, reason: 'local-already-applied', localApplied: pending.snapshot.localEntries.length };
+  }
+  if (Date.now() - pending.at > 120000) return { ok: true, skipped: true, reason: 'stale' };
+  if (!accountPrefSync.readConfig(DATA_DIR).enabled) return { ok: true, skipped: true, reason: 'disabled' };
+  if (!cdp || !cdp.connected) return { ok: false, skipped: true, reason: 'cdp-offline' };
+  try {
+    const result = await withAccountPrefTimeout(
+      runCdpExpression(accountPrefSync.buildApplyExpression(pending.snapshot, targetUid), { awaitPromise: true }),
+      22000, '写入目标账号偏好'
+    );
+    log('[account-pref] 切号后同步(' + triggerLabel + '): ' + JSON.stringify({
+      ok: !!(result && result.ok), applied: result && result.applied ? result.applied.length : 0,
+      failed: result && result.failed ? result.failed.length : 0, reason: result && result.reason || '',
+    }));
+    return result || { ok: false };
+  } catch (error) {
+    log('[account-pref] 切号后写入失败（不影响登录）: ' + String((error && error.message) || error));
+    return { ok: false, error: String((error && error.message) || error) };
+  }
+}
+
 function automationSwitchAccount(account) {
   const target = account && typeof account === 'object' ? account : { uid: String(account || '').trim() };
   const run = automationAccountSwitchTail.then(async () => {
@@ -6876,9 +7203,11 @@ function automationSwitchAccount(account) {
     const releaseRendererReload = beginRendererReloadPriority();
     try {
       await prepareLiveAuthBeforeSwitch(uid);
+      await captureAccountPrefSyncSnapshot(active ? active.uid : '', uid);
       const acct = switchTo(DATA_DIR, uid, log);
       pendingAutomationAccountSwitch = { account: { uid: acct.uid, nickname: acct.nickname } };
       await reloadWorkBuddyPage();
+      await applyAccountPrefSyncAfterSwitch(acct.uid, 'automation-switch');
       if (pendingAutomationAccountSwitch) {
         const switchEvent = pendingAutomationAccountSwitch;
         pendingAutomationAccountSwitch = null;
@@ -6886,6 +7215,7 @@ function automationSwitchAccount(account) {
       }
       return { ok: true, uid: acct.uid, nickname: acct.nickname, switched: true };
     } catch (error) {
+      pendingAccountPrefSync = null;
       pendingAutomationAccountSwitch = null;
       throw error;
     } finally {
@@ -8402,6 +8732,21 @@ function sessionRangeMs(range) {
   return 0;
 }
 
+// 供 fs.cp filter(src, dest) 使用：只放行文件/目录/符号链接（拦截 socket/设备类特殊文件），
+// 并跳过目标已是源的同 inode 硬链接（内容已物理同源），避免 fs.cp 抛 EINVAL 误记 failedFiles。
+function isCopyableSessionEntry(fsMod, src, dest) {
+  let st;
+  try { st = fsMod.lstatSync(src); } catch (_) { return false; }
+  if (!(st.isFile() || st.isDirectory() || st.isSymbolicLink())) return false;
+  if (dest) {
+    try {
+      const dt = fsMod.lstatSync(dest);
+      if (st.isFile() && dt.isFile() && st.dev === dt.dev && st.ino === dt.ino) return false;
+    } catch (_) {}
+  }
+  return true;
+}
+
 // 复制会话的消息文件：projects/<项目>/<id>.jsonl + <id>/、workspace/sessions/<id>/、
 // tasks/<id>/、file-history/<id>/、artifact-index/<id>.json（全部以新 id 命名复制）
 // 异步实现：切号复制大批会话时，同步 cpSync 会阻塞主线程几十秒，把注入定时器、
@@ -8440,12 +8785,8 @@ async function copySessionFiles(wbHome, oldId, newId, lineageIds = [], options =
       //    ⚠️ 必须**放行符号链接**：`fs.cp` 默认就会复制链接本身（dereference:false），
       //    只放行 file/dir 会把它静默跳过 ⇒ 那是本次修复**会引入的新回归**。
       //    要拦的只有 socket / FIFO / 字符设备 / 块设备这类**根本无法复制**的特殊文件。
-      const onlyCopyable = (src) => {
-        try {
-          const st = fsMod.lstatSync(src);
-          return st.isFile() || st.isDirectory() || st.isSymbolicLink();
-        } catch (_) { return false; }
-      };
+      //    另外跳过已是同 inode 硬链接的目标文件（产物硬链接去重后的必然形态），防 fs.cp EINVAL。
+      const onlyCopyable = (src, dest) => isCopyableSessionEntry(fsMod, src, dest);
       await fsMod.promises.cp(from, to, {
         recursive: true, force: true, preserveTimestamps: true, filter: onlyCopyable,
       });
@@ -8722,6 +9063,7 @@ function sortAutoCopyPlanBySize(plan, wbHome, options = {}) {
     index: cache ? cache.index : null,
     wbHome,
     measure: sessionContentSize,
+    skipMeasure: options.skipMeasure === true,
     now: options.now,
     freshMs: options.freshMs,
     probe: options.probe,
@@ -11673,7 +12015,9 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels, opts) {
     // 排序：先分档（产物体积 / 产物文件数），档内仍按体积升序。取数优先用空间扫描
     // 派生出来的清单，缺口才现场测量 —— 详见 sortAutoCopyPlanBySize 的注释。
     const planPhaseAt = Date.now();
-    const sized = sortAutoCopyPlanBySize(await buildAutoCopyPlan(sourceUid, targetUid), wbHome, { uid: sourceUid });
+    // 预同步（job.skipSizeMeasure=true）分档排序只做轻量缓存读取，不在切号主线程上同步递归测体积；
+    // 排序先后只影响先复制哪一条，不影响任何会话的复制/跳过判据。手动「立即同步」仍照旧测体积。
+    const sized = sortAutoCopyPlanBySize(await buildAutoCopyPlan(sourceUid, targetUid), wbHome, { uid: sourceUid, skipMeasure: job.skipSizeMeasure === true });
     job.planPhaseMs = Date.now() - planPhaseAt;
     job.plan = sized.plan;
     job.total = job.plan.length;
@@ -12395,8 +12739,9 @@ function isApiRequestAuthorized(req, p) {
   const origin = String(req.headers.origin || '');
   if (origin && !isAllowedApiOrigin(origin)) return false;
   if (PUBLIC_API_PATHS.has(p)) return true;
-  // 保留无 Origin 的手动 launcher/curl 注入兼容；诊断面包屑仍需当前 profile token。
-  if (!origin && p === '/api/inject') return true;
+  // 保留无 Origin 的手动 launcher/curl 注入与启动前登录态预同步兼容；
+  // 两者仅限本机回环调用，诊断面包屑仍需当前 profile token。
+  if (!origin && (p === '/api/inject' || p === '/api/auth/prepare-launch')) return true;
   return hasApiToken(req);
 }
 
@@ -12539,9 +12884,44 @@ function readWorkbuddySettings() {
   }
 }
 
+// Windows 上新旧版本并存或安全软件介入时，recursive mkdir 可能瞬时失败；
+// 目录已存在（EEXIST 且确为目录）直接视为成功，避免把无害竞态误报成崩溃。
+function ensureSettingsDirectory(dir) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      return;
+    } catch (error) {
+      lastError = error;
+      if (error && error.code === 'EEXIST') {
+        try { if (fs.statSync(dir).isDirectory()) return; } catch (_) {}
+      }
+    }
+  }
+  throw lastError;
+}
+// 上报纯状态布尔 + 脱敏后的原始错误消息，绝不携带用户主目录或凭据。
+function settingsDirState(dir, error) {
+  const state = {
+    errorName: String(error && error.name || 'Error').slice(0, 80),
+    errorCode: String(error && error.code || 'unknown').slice(0, 80),
+    syscall: String(error && error.syscall || 'unknown').slice(0, 80),
+    errorMessage: redactText(error && error.message || '').slice(0, 300),
+  };
+  try { state.exists = fs.existsSync(dir); } catch (_) { state.exists = null; }
+  try { state.isDir = fs.statSync(dir).isDirectory(); } catch (_) { state.isDir = false; }
+  try {
+    const parent = path.dirname(dir);
+    state.parentExists = fs.existsSync(parent);
+    state.parentIsDir = fs.statSync(parent).isDirectory();
+  } catch (_) { state.parentExists = false; state.parentIsDir = false; }
+  try { fs.accessSync(dir, fs.constants.W_OK); state.writable = true; } catch (_) { state.writable = false; }
+  return state;
+}
 function writeWorkbuddySettings(settings) {
   const file = workbuddySettingsPath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  ensureSettingsDirectory(path.dirname(file));
   replaceFileWithRetry(file, JSON.stringify(settings, null, 2) + '\n');
 }
 
@@ -13033,9 +13413,7 @@ function readSessionState() {
           extra: {
             platform: process.platform,
             settingsWrite: 'first-run-session-seed',
-            errorName: String(error && error.name || 'Error').slice(0, 80),
-            errorCode: String(error && error.code || 'unknown').slice(0, 80),
-            syscall: String(error && error.syscall || 'unknown').slice(0, 80),
+            ...settingsDirState(path.dirname(workbuddySettingsPath()), error),
           },
         }).catch(() => {});
       }
@@ -17028,6 +17406,16 @@ function handleApiRoute(req, res) {
     );
   }
 
+  // launcher 拉起客户端前调用：先把当前登录态同步到 5.14.1+ 的 -dev.info 登录位，
+  // 避免旧用户升级后首次启动未登录，或切号重启后客户端身份不跟随。
+  if (req.method === 'POST' && p === '/api/auth/prepare-launch') {
+    try {
+      return json(res, 200, Object.assign({ ok: true }, prepareAuthBeforeClientLaunch(DATA_DIR, log)));
+    } catch (e) {
+      return json(res, 500, { ok: false, error: e.message });
+    }
+  }
+
   // ⭐ 官方 5.7.3 的定时任务（**只读**）。见 readOfficialAutomations 的注释：
   //    插件看不见官方任务会导致「重复执行」与「同一分钟抢会话/抢账号」两个后果。
   //    同时返回「同槽位冲突」（只判定 daily，理由见 findOfficialSlotConflicts）。
@@ -17116,6 +17504,32 @@ function handleApiRoute(req, res) {
       }));
       return json(res, 200, { ok: true, profileId: PROFILE.id, examples, protocolZh: paths.protocolZh, protocolEn: paths.protocolEn });
     } catch (error) { return json(res, 500, { ok: false, error: error.message }); }
+  }
+
+  if (req.method === 'GET' && p === '/api/self-repair/prompt') {
+    try {
+      const lang = url.searchParams.get('lang') === 'en' ? 'en' : 'zh';
+      selfRepairGuide.writeSelfRepairGuide(DATA_DIR);
+      return json(res, 200, { ok: true, prompt: selfRepairGuide.buildSelfRepairPrompt(lang), guidePath: path.join(DATA_DIR, selfRepairGuide.GUIDE_FILENAME) });
+    } catch (error) { return json(res, 500, { ok: false, error: error.message }); }
+  }
+
+  if (req.method === 'POST' && p === '/api/self-repair/agent') {
+    return readBody(req).then(async (body) => {
+      const lang = body && body.language === 'en' ? 'en' : 'zh';
+      // 通用提示词不依赖本机环境变量采集，也不依赖手册落盘成功（DATA_DIR 不可写恰是常见根因）。
+      const prompt = selfRepairGuide.buildSelfRepairPrompt(lang);
+      selfRepairGuide.writeSelfRepairGuide(DATA_DIR);
+      const guidePath = path.join(DATA_DIR, selfRepairGuide.GUIDE_FILENAME);
+      try {
+        await openNewAutomationAgentTask(prompt);
+        log('[self-repair] 已启动 Agent 自查修复会话（通用自主排查提示词）');
+        return json(res, 202, { ok: true, guidePath });
+      } catch (error) {
+        // CDP 断开时无法自动开会话：把通用提示词回传，面板支持一键复制手动交给 Agent。
+        return json(res, 409, { ok: false, error: error.message || String(error), guidePath, prompt });
+      }
+    });
   }
 
   if (req.method === 'POST' && p === '/api/automations/agent-generate') {
@@ -17786,6 +18200,38 @@ function handleApiRoute(req, res) {
         applyStartupForceAutoUpdate(PROFILE.dataRoot, mute);
         log('[client-update] 被动更新' + (mute ? '已静音' : '已恢复') + '（下次启动客户端生效）');
         return json(res, 200, { ok: true, ...saved, restartRequired: true });
+      } catch (e) {
+        return json(res, 500, { ok: false, error: String((e && e.message) || e) });
+      }
+    });
+  }
+
+  // 快照导航免重启实验开关（默认关闭；只存 DATA_DIR/fast-switch.json）。
+  if (req.method === 'GET' && p === '/api/fast-switch') {
+    return json(res, 200, { ok: true, ...readFastSwitchConfig() });
+  }
+  if (req.method === 'POST' && p === '/api/fast-switch-set') {
+    return readBody(req).then((body) => {
+      try {
+        const saved = writeFastSwitchConfig(body && body.enabled === true);
+        log('[switch] 免重启快照导航实验开关已' + (saved.enabled ? '开启' : '关闭'));
+        return json(res, 200, { ok: true, ...saved });
+      } catch (e) {
+        return json(res, 500, { ok: false, error: String((e && e.message) || e) });
+      }
+    });
+  }
+
+  // 切号模型与思考强度偏好同步（默认关闭；只存 DATA_DIR/account-pref-sync.json）。
+  if (req.method === 'GET' && p === '/api/account-pref-sync') {
+    return json(res, 200, { ok: true, ...accountPrefSync.readConfig(DATA_DIR) });
+  }
+  if (req.method === 'POST' && p === '/api/account-pref-sync-set') {
+    return readBody(req).then((body) => {
+      try {
+        const saved = accountPrefSync.setEnabled(DATA_DIR, body && body.enabled === true);
+        log('[account-pref] 切号模型与思考强度同步已' + (saved.enabled ? '开启' : '关闭'));
+        return json(res, 200, { ok: true, ...saved });
       } catch (e) {
         return json(res, 500, { ok: false, error: String((e && e.message) || e) });
       }
@@ -21595,6 +22041,13 @@ runtimeScriptCompat();
         //    ⇒ 这就是「手动切号后内容不全」比自动路更常见的原因。
         //    预同步内部**自己占/放** assertAccountSwitchIdle 那道闸门，所以下面 ② 那道仍保留：
         //    它保护的是「切号本身」；此刻预同步已结束、闸门已释放，能正常占上。
+        if (body.reload && sourceUid && sourceUid !== uid && readFastSwitchConfig().enabled) {
+          try {
+            await stopActiveGenerationBeforeFastSwitch();
+          } catch (stopErr) {
+            log('[switch] 切号前停止生成保护异常（继续切号）: ' + String((stopErr && stopErr.message) || stopErr).slice(0, 160));
+          }
+        }
         let preSyncedOnce = false;
         if (sourceUid && sourceUid !== uid) {
           const targetAccount = listAccounts(DATA_DIR).find((a) => String(a.uid || '') === uid) || null;
@@ -21655,6 +22108,7 @@ runtimeScriptCompat();
         //   前者是普通的 CDP 读写（不 reload），不需要被保护；后者到 reload 结束才是要保护的窗口。
         releaseRendererReload = body.reload ? beginRendererReloadPriority() : null;
         await prepareLiveAuthBeforeSwitch(uid);
+        await captureAccountPrefSyncSnapshot(sourceUid, uid);
         const acct = switchTo(DATA_DIR, uid, log);
         pendingRelaunchAuth = { uid: String(acct.uid), savedAt: Date.now() };
         // [2026-10-02 吸纳上游 1.2.11] 文案修正：原来说「重启 WorkBuddy」，但实际**只需刷新窗口**
@@ -21715,9 +22169,22 @@ runtimeScriptCompat();
           try {
             pendingAutomationAccountSwitch = { account: { uid: acct.uid, nickname: acct.nickname } };
             // 只刷新页面会沿用旧 accountSnapshot/wbSeedToken，官方客户端仍是旧账号。
-            await restartWorkBuddyForAccountSwitch(uid);
+            let switchMode = 'restart';
+            if (readFastSwitchConfig().enabled) {
+              try {
+                await navigateWorkBuddyForAccountSwitch(uid);
+                switchMode = 'navigate';
+              } catch (navError) {
+                log('[switch] 免重启快照导航未生效，自动回退退出重启: ' + String((navError && navError.message) || navError));
+              }
+            }
+            if (switchMode !== 'navigate') {
+              await restartWorkBuddyForAccountSwitch(uid);
+            }
+            lastAccountSwitchMode = switchMode;
+            await applyAccountPrefSyncAfterSwitch(acct.uid, switchMode === 'navigate' ? 'manual-switch-nav' : 'manual-switch');
             reloaded = true;
-            log('[switch] 已重启 WorkBuddy 窗口使新账号生效');
+            log(switchMode === 'navigate' ? '[switch] 已通过免重启导航切换 WorkBuddy 账号' : '[switch] 已重启 WorkBuddy 窗口使新账号生效');
             // 某些 renderer 不发送 Page.loadEventFired；刷新流程已返回且新页面已挂载时兜底。
             if (pendingAutomationAccountSwitch) {
               const switchEvent = pendingAutomationAccountSwitch;
@@ -21737,16 +22204,19 @@ runtimeScriptCompat();
         // 与自动切号（限流收尾切回 / 闲置切回）共用同一份实现，避免三处各写一遍走样。
         // ⭐ 2026-09-30：**已经预同步过就不再发起**（否则白跑一次全量扫描 + 生成 plan）。
         // 复制本身幂等，但幂等省掉的是「重复复制」，省不掉那次读盘。
+        pendingAccountPrefSync = null;
         const autoCopyJob = preSyncedOnce ? null : autoCopyAfterAccountSwitch(sourceUid, uid, 'switch-api');
         // ⭐⭐ 成功终态：手动切号**必须**落 done。旧代码从不落终态 ⇒ 状态永远停在 `syncing/active=true`
         //     ⇒ 弹窗不消失（用户实测：切号成功、窗口一直挂着「正在同步会话」，只能手点两次「终止」）。
         //    `done` 是终态：`setSwitchFlowPhase` 会置 active=false/finishedAt ⇒ 渲染层下一轮轮询即收掉弹窗。
+        lastAccountSwitchMode = body.reload ? lastAccountSwitchMode : 'no-reload';
         setSwitchFlowPhase('done', { uid: acct.uid, nickname: acct.nickname || '', reloaded: reloaded === true });
         return json(res, 200, {
           ok: true,
           uid: acct.uid,
           nickname: acct.nickname,
           reloaded,
+          switchMode: body.reload ? lastAccountSwitchMode : 'no-reload',
           autoCopy: autoCopyJob ? { jobId: autoCopyJob.id, total: autoCopyJob.total } : { total: 0 },
           hint: reloaded ? '已切换并触发窗口刷新' : hint,
         });
@@ -22270,8 +22740,11 @@ cleanupClientTmpOnce('启动');
 const clientTmpCleanupTimer = setInterval(() => cleanupClientTmpOnce('定时'), 24 * 60 * 60 * 1000);
 clientTmpCleanupTimer.unref && clientTmpCleanupTimer.unref();
 setTimeout(() => { try { alignOfficialAuthStore('daemon 启动'); } catch (e) { log(`[auth-align] 启动对齐失败: ${e.message}`); } }, 1200);
-log('WorkBuddy 多账号切换器启动 (CDP 模式)');
-log(`登录信息文件: ${currentAuthFile() || '(未唯一确认)'}`);
+  // 启动即预同步 dev 登录位：兼容旧用户从 5.13/旧版升级到 5.14.1+ 后首次启动未登录
+  try { prepareAuthBeforeClientLaunch(DATA_DIR, log); }
+  catch (e) { log(`[auth] 启动登录态预同步失败: ${e.message}`); }
+  log('WorkBuddy 多账号切换器启动 (CDP 模式)');
+  log(`登录信息文件: ${currentAuthFile() || '(未唯一确认)'}`);
 log(`备份目录: ${DATA_DIR}`);
 updateDebug('daemon-start', { authFile: currentAuthFile(), dataDir: DATA_DIR, appPath: IS_WIN ? WORKDADDY_DIR_WIN : macWorkDaddyAppPath(), apiPort: UI_PORT_BASE });
 
@@ -22280,6 +22753,7 @@ updateDebug('daemon-start', { authFile: currentAuthFile(), dataDir: DATA_DIR, ap
 // 刷一条「WorkBuddy 未连接，无法读取页面状态」的失败日志，故整体不安装。
 for (const preset of (PROFILE.capabilities.lite ? [] : [
   'close-buddy-popups.json',
+  'plugin-self-repair.json',
   ...(PROFILE.capabilities.accounts ? ['keep-accounts-active.json'] : []),
   ...(PROFILE.id === 'workbuddy-cn' ? ['buddy-travel.json', 'daily-account-checkin.json', 'daily-account-activate.json'] : []),
 ])) {
@@ -22302,6 +22776,7 @@ if (PROFILE.capabilities.accounts && !PROFILE.capabilities.lite) {
     if (result && result.status === 'upgraded') log(`[automation] 内置任务已升级: rate-limit-auto-switch (revision ${result.revision})`);
   } catch (_) { log('[automation] 初始化内置任务失败: rate-limit-auto-switch'); }
 }
+selfRepairGuide.writeSelfRepairGuide(DATA_DIR);
 restoreSleepMode();
 startServer();
 cdpLoop();

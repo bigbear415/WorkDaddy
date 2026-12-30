@@ -69,7 +69,7 @@ echo "==> 应用图标已同步（背景 #e1e1e1）"
 # 复用旧壳时也要更新启动器及其运行时选择逻辑，避免再次选到不支持 SQLite 的 Node。
 install -m 755 scripts/assets/macos-shell/Contents/MacOS/launcher "$APP/Contents/MacOS/launcher"
 install -m 644 scripts/mac-node-runtime.sh "$APP/Contents/Resources/scripts/mac-node-runtime.sh"
-for f in daemon.js toast-runtime.js toast-options.js primary-account.js completion-report.js automation-runtime.js automation-model.js automation-packages.js automation-compatibility.js automation-transfer.js automation-discovery.js automation-zip.js automation.js automation-picker.js token-refresh.js token-relay.js session-db.js session-fork.js session-copy-error.js session-sync.js session-dirty.js auto-copy-judge.js auto-copy-leader.js third-party-models.js secure-transfer.js session-transfer.js windows-process-boundary.js windows-installer-launch.js workbuddy-compat.js inject.js theme-patches.js theme-text-shadow.js theme-vars.js wallpaper-video.js credit-segments.js credit-resource-queries.js credit-request-usage.js credit-history-sync.js credit-usage-store.js credit-rotation.js token-stats.js stats-discipline.js thinking-stats.js context-audit.js work-handoff.js context-fix.js memory-paths.js memory-governance.js memory-inheritance.js growth-active.js growth-daily.js growth-tasks.js atomic-file-write.js dsh-ops-bridge.mjs workbuddy-launch-env.js model-switch-guard.js client-tmp-cleanup.js ui-port.js checkin-result.js side-gateway.js side-gateway-ui.js ck-memory.js ck-memory-ui.js ck-mcp.js ck-hook-prompt.js tunnel-ingress.js lib.js platform.js profiles.js workbuddy-target.js cdp-targets.js sentry-report.js usage-report.js usage-unified.js usage-board-html.js session-titles.js session-cost.js limit-failover.js model-limit-transcript.js account-health.js structured-error.js api-gateway.js markdown-preview.js codebuddy-native.js codebuddy-session-store.js codebuddy-files.js renderer-api-bridge.js account-switch-log.js update-error.js release-notes.js schedule-ledger.js idle-switchback.js space-scan.js scheduled-send.js copy-manifest.js cloud-cleanup.js install.sh relaunch-with-cdp.sh uninstall.sh apply-update.sh; do
+for f in daemon.js toast-runtime.js toast-options.js primary-account.js completion-report.js automation-runtime.js automation-model.js automation-packages.js automation-compatibility.js automation-transfer.js automation-discovery.js automation-zip.js automation.js automation-picker.js token-refresh.js token-relay.js session-db.js account-pref-sync.js self-repair-guide.js session-fork.js session-copy-error.js session-sync.js session-dirty.js auto-copy-judge.js auto-copy-leader.js third-party-models.js secure-transfer.js session-transfer.js windows-process-boundary.js windows-installer-launch.js workbuddy-compat.js inject.js theme-patches.js theme-text-shadow.js theme-vars.js wallpaper-video.js credit-segments.js credit-resource-queries.js credit-request-usage.js credit-history-sync.js credit-usage-store.js credit-rotation.js token-stats.js stats-discipline.js thinking-stats.js context-audit.js work-handoff.js context-fix.js memory-paths.js memory-governance.js memory-inheritance.js growth-active.js growth-daily.js growth-tasks.js atomic-file-write.js dsh-ops-bridge.mjs workbuddy-launch-env.js model-switch-guard.js client-tmp-cleanup.js ui-port.js checkin-result.js side-gateway.js side-gateway-ui.js ck-memory.js ck-memory-ui.js ck-mcp.js ck-hook-prompt.js tunnel-ingress.js lib.js platform.js profiles.js workbuddy-target.js cdp-targets.js sentry-report.js usage-report.js usage-unified.js usage-board-html.js session-titles.js session-cost.js limit-failover.js model-limit-transcript.js account-health.js structured-error.js api-gateway.js markdown-preview.js codebuddy-native.js codebuddy-session-store.js codebuddy-files.js renderer-api-bridge.js account-switch-log.js update-error.js release-notes.js schedule-ledger.js idle-switchback.js space-scan.js scheduled-send.js copy-manifest.js cloud-cleanup.js install.sh relaunch-with-cdp.sh uninstall.sh apply-update.sh; do
   [ -f "scripts/$f" ] && cp "scripts/$f" "$APP/Contents/Resources/scripts/$f"
 done
 # Injection reads the wordmark at runtime; keep brand assets in both profiles.
@@ -135,6 +135,8 @@ chmod 644 "$APP/Contents/Resources/scripts/session-db.js" \
   "$APP/Contents/Resources/scripts/growth-daily.js" \
   "$APP/Contents/Resources/scripts/growth-tasks.js" \
   "$APP/Contents/Resources/scripts/atomic-file-write.js" \
+  "$APP/Contents/Resources/scripts/account-pref-sync.js" \
+  "$APP/Contents/Resources/scripts/self-repair-guide.js" \
   "$APP/Contents/Resources/scripts/dsh-ops-bridge.mjs" \
   "$APP/Contents/Resources/scripts/workbuddy-launch-env.js" \
   "$APP/Contents/Resources/scripts/model-switch-guard.js" \
@@ -432,13 +434,68 @@ if [ "$TARGET_APP_BUNDLE" = "$APP_BIN" ] || [ ! -d "$TARGET_APP_BUNDLE" ]; then
   exit 1
 fi
 OPEN_ARGS=(--args "--remote-debugging-port=$PORT")
+EXTRA_ARGS=()
 case "$PROFILE" in
-  codebuddy-cn) OPEN_ARGS+=(--inspect=127.0.0.1:9244) ;;
-  codebuddy-intl) OPEN_ARGS+=(--inspect=127.0.0.1:9245) ;;
+  codebuddy-cn) EXTRA_ARGS+=(--inspect=127.0.0.1:9244); OPEN_ARGS+=(--inspect=127.0.0.1:9244) ;;
+  codebuddy-intl) EXTRA_ARGS+=(--inspect=127.0.0.1:9245); OPEN_ARGS+=(--inspect=127.0.0.1:9245) ;;
 esac
-if ! /usr/bin/open -a "$TARGET_APP_BUNDLE" "${OPEN_ARGS[@]}"; then
-  notify "WorkDaddy" "无法启动 WorkBuddy，请重试"
-  exit 1
+# WorkBuddy 5.14.1+ 生产模式启动早期会剥离 --remote-debugging-port 等调试开关；
+# 主程序仅在 NODE_ENV=development 时按 WORKBUDDY_REMOTE_DEBUGGING_PORT 放行 CDP
+# 并自动补齐 remote-allow-origins。旧版继续走 LaunchServices 的 open -a。
+workbuddy_needs_cdp_dev_env() {
+  local bundle="$1" ver major rest minor patch
+  [ -f "$bundle/Contents/Info.plist" ] || return 1
+  ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Contents/Info.plist" 2>/dev/null || true)"
+  [ -n "$ver" ] || return 1
+  major="${ver%%.*}"; rest="${ver#*.}"; minor="${rest%%.*}"; patch="${rest#*.}"; patch="${patch%%.*}"
+  case "$major" in ''|*[!0-9]*) return 1 ;; esac
+  case "$minor" in ''|*[!0-9]*) minor=0 ;; esac
+  case "$patch" in ''|*[!0-9]*) patch=0 ;; esac
+  [ "$major" -gt 5 ] && return 0
+  [ "$major" -lt 5 ] && return 1
+  [ "$minor" -gt 14 ] && return 0
+  [ "$minor" -lt 14 ] && return 1
+  [ "$patch" -ge 1 ]
+}
+if workbuddy_needs_cdp_dev_env "$TARGET_APP_BUNDLE"; then
+  # 5.14.1+ 仅 NODE_ENV=development 时按 WORKBUDDY_REMOTE_DEBUGGING_PORT 放行 CDP。
+  # macOS open --env 实测不向 .app 传递变量，故直接执行二进制；启动器自身用
+  # LSUIElement 隐藏，Dock 上只出现官方 WorkBuddy（其 bundle 身份不变）。
+  LAUNCH_ENV=(env "NODE_ENV=development" "WORKBUDDY_REMOTE_DEBUGGING_PORT=$PORT")
+  DEV_AUTH_FILE="$HOME/.workbuddy/auth/workbuddy-desktop-dev.info"
+  if [ "$PROFILE" = "workbuddy-cn" ]; then
+    # 先请 daemon 按账号池/官方新旧路径同步登录态，再启动客户端（旧用户升级兼容）
+    PREP_RESULT="$(curl -s --max-time 3 -X POST "http://127.0.0.1:${UI_PORT}/api/auth/prepare-launch" 2>/dev/null || true)"
+    if ! printf '%s' "$PREP_RESULT" | grep -q '"ok":true'; then
+      # daemon 不可用时按候选路径兜底：官方新路径 → 旧扩展目录 → 账号池最新备份
+      AUTH_SRC=""
+      for cand in \
+        "$HOME/.workbuddy/auth/workbuddy-desktop.info" \
+        "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info"; do
+        if [ -f "$cand" ]; then AUTH_SRC="$cand"; break; fi
+      done
+      if [ -z "$AUTH_SRC" ] && [ -d "$DATA_DIR/accounts" ]; then
+        AUTH_SRC="$(ls -t "$DATA_DIR/accounts"/*.info 2>/dev/null | head -n 1 || true)"
+      fi
+      if [ -n "$AUTH_SRC" ] && [ -f "$AUTH_SRC" ]; then
+        if cp "$AUTH_SRC" "$DEV_AUTH_FILE.wdtmp" 2>/dev/null; then
+          chmod 600 "$DEV_AUTH_FILE.wdtmp" 2>/dev/null || true
+          mv -f "$DEV_AUTH_FILE.wdtmp" "$DEV_AUTH_FILE" 2>/dev/null || true
+        fi
+      fi
+    fi
+    if [ -f "$DEV_AUTH_FILE" ]; then
+      LAUNCH_ENV+=("CODEBUDDY_AUTH_FILE_PATH=$DEV_AUTH_FILE")
+    fi
+  fi
+  echo "[$(date -u +%FT%TZ)] WorkBuddy 5.14.1+ 以开发开关模式启动 CDP=$PORT (NODE_ENV=development)"
+  nohup "${LAUNCH_ENV[@]}" "$APP_BIN" "--remote-debugging-port=$PORT" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}" >/dev/null 2>&1 &
+  disown 2>/dev/null || true
+else
+  if ! /usr/bin/open -a "$TARGET_APP_BUNDLE" "${OPEN_ARGS[@]}"; then
+    notify "WorkDaddy" "无法启动 WorkBuddy，请重试"
+    exit 1
+  fi
 fi'''
 if old in s:
     s = s.replace(old, new)

@@ -1377,7 +1377,7 @@
         var weight = Math.max(0.008, amount / total);
         var tip = creditTip(segment);
         var attrTip = esc(tip).replace(/"/g, '&quot;');
-        return '<span class="wbs-credit-segment" style="--wbs-credit-alpha:' + creditOpacity(segment.expiresAt ? (Number(segment.expiresAt) - Date.now()) / 86400000 : null).toFixed(5) + ';flex:' + weight.toFixed(4) + ' 1 0" data-tip="' + attrTip + '" aria-label="' + attrTip + '"></span>';
+        return '<span class="wbs-credit-segment" style="--wbs-credit-alpha:' + creditOpacity(segment.expiresAt ? (Number(segment.expiresAt) - Date.now()) / 86400000 : null).toFixed(5) + ';flex:' + weight.toFixed(4) + ' 1 0" title="' + attrTip + '" data-tip="' + attrTip + '" aria-label="' + attrTip + '"></span>';
       }).join('');
       return '<div class="wbs-credit-bar" role="img" aria-label="积分到期分布">' + cells + '</div>';
     }
@@ -1422,17 +1422,54 @@
 
     function modelRateLimitTip(record) {
       var name = String(record && (record.modelName || record.modelId) || '未知模型');
-      var reset = record && record.resetAt ? Number(record.resetAt) : 0;
-      var line = reset && isFinite(reset)
-        ? wbsTranslateString('预计解封：', WBS_LANGUAGE) + fmtDateTimeSeconds(reset) + '（' + wbsTranslateString(fmtCreditExpiry(reset), WBS_LANGUAGE) + '）'
-        : wbsTranslateString('预计解封：时间未知', WBS_LANGUAGE);
-      return name + '\n' + line;
+      var info = modelRateLimitResetInfo(record);
+      return name + '\n' + wbsTranslateString('预计解封：', WBS_LANGUAGE) + info.text + info.remaining;
     }
 
-    function modelRateLimitBadgeHtml(a) {
-      var records = a && Array.isArray(a.modelRateLimits) ? a.modelRateLimits.filter(function (record) {
-        return record && record.modelId;
+    // 同一模型可能以「hy4.1-flash」与「hy4.1-flash-paid」两种 modelId 各落一条，
+    // 解封时间完全相同却在弹窗重复展示。按基础模型名归并，优先保留信息更完整的一条。
+    function dedupeModelRateLimits(records) {
+      var list = Array.isArray(records) ? records.filter(function (r) {
+        return r && r.modelId;
       }) : [];
+      var byKey = {}, order = [];
+      list.forEach(function (r) {
+        var key = String(r.modelId).replace(/-paid$/i, '').toLowerCase();
+        if (!byKey[key]) { byKey[key] = r; order.push(key); return; }
+        var prev = byKey[key], prevScore = (prev.resetAt ? 4 : 0) +
+          (/-paid$/i.test(String(prev.modelId)) ? 2 : 0) + (Number(prev.observedAt) || 0) / 1e12;
+        var nextScore = (r.resetAt ? 4 : 0) +
+          (/-paid$/i.test(String(r.modelId)) ? 2 : 0) + (Number(r.observedAt) || 0) / 1e12;
+        if (nextScore >= prevScore) byKey[key] = r;
+      });
+      return order.map(function (k) { return byKey[k]; });
+    }
+    // 官方未给解封时刻（resetAt 为空）的记录，按与 account-health 相同的 10 分钟窗口展示：
+    // 上游 1.2.8 要求库里「时间未知 ⇒ 只记不删」，故过期过滤和解封推算只放展示层，
+    // 避免徽标永久残留、弹窗永远显示「时间未知」。
+    var WBS_RATE_LIMIT_UNKNOWN_WINDOW_MS = 10 * 60 * 1000;
+    function activeModelRateLimits(records) {
+      var now = Date.now();
+      return dedupeModelRateLimits(records).filter(function (r) {
+        if (!r) return false;
+        var reset = Number(r.resetAt) || 0;
+        if (reset > 0) return reset > now;
+        var obs = Number(r.observedAt) || 0;
+        return obs > 0 && (now - obs) < WBS_RATE_LIMIT_UNKNOWN_WINDOW_MS;
+      });
+    }
+    function modelRateLimitResetInfo(record) {
+      var reset = Number(record && record.resetAt) || 0;
+      if (reset > 0) return { text: fmtDateTimeSeconds(reset), remaining: '（' + wbsTranslateString(fmtCreditExpiry(reset), WBS_LANGUAGE) + '）' };
+      var obs = Number(record && record.observedAt) || Date.now();
+      var estimate = obs + WBS_RATE_LIMIT_UNKNOWN_WINDOW_MS;
+      return {
+        text: fmtDateTimeSeconds(estimate) + wbsTranslateString('（推算）', WBS_LANGUAGE),
+        remaining: '（' + wbsTranslateString(fmtCreditExpiry(estimate), WBS_LANGUAGE) + '）',
+      };
+    }
+    function modelRateLimitBadgeHtml(a) {
+      var records = activeModelRateLimits(a && a.modelRateLimits);
       if (!records.length) return '';
       var label = records.length === 1 ? wbsTranslateString('模型限流', WBS_LANGUAGE) : wbsTranslateString('模型限流·', WBS_LANGUAGE) + records.length;
       // 一句摘要即可；多行详情交给富悬浮弹层，窄面板下不会被原生 tooltip 撑乱。
@@ -1442,17 +1479,13 @@
     }
 
     function modelRateLimitPopoverHtml(account) {
-      var records = account && Array.isArray(account.modelRateLimits) ? account.modelRateLimits.filter(function (record) {
-        return record && record.modelId;
-      }) : [];
+      var records = activeModelRateLimits(account && account.modelRateLimits);
       var rows = records.map(function (record) {
         var name = String(record.modelName || record.modelId || '未知模型');
-        var reset = record.resetAt ? Number(record.resetAt) : 0;
-        var resetText = reset && isFinite(reset) ? fmtDateTimeSeconds(reset) : wbsTranslateString('时间未知', WBS_LANGUAGE);
-        var remaining = reset && isFinite(reset) ? '（' + wbsTranslateString(fmtCreditExpiry(reset), WBS_LANGUAGE) + '）' : '';
+        var info = modelRateLimitResetInfo(record);
         return '<div class="wbs-daily-detail wbs-model-rate-limit-detail"><i class="rate-limit"></i>' +
           '<span>' + wbsTranslateString('模型限流', WBS_LANGUAGE) + '</span><b class="wbs-model-rate-limit-model">' + esc(name) + '</b>' +
-          '<span>' + wbsTranslateString('预计解封', WBS_LANGUAGE) + '</span><b class="wbs-model-rate-limit-reset">' + esc(resetText + remaining) + '</b></div>';
+          '<span>' + wbsTranslateString('预计解封', WBS_LANGUAGE) + '</span><b class="wbs-model-rate-limit-reset">' + esc(info.text + info.remaining) + '</b></div>';
       }).join('');
       return '<div class="wbs-daily-popover-head"><strong>' + wbsTranslateString('模型频率限制', WBS_LANGUAGE) + '</strong><span>' + wbsTranslateString('账号状态', WBS_LANGUAGE) + '</span></div>' +
         (rows || '<div class="wbs-daily-popover-empty">' + wbsTranslateString('当前没有有效的模型限流记录', WBS_LANGUAGE) + '</div>');
@@ -1461,18 +1494,14 @@
     function modelRateLimitSummaryPopoverHtml(accounts) {
       var groups = [];
       (Array.isArray(accounts) ? accounts : []).forEach(function (account) {
-        var records = account && Array.isArray(account.modelRateLimits) ? account.modelRateLimits.filter(function (record) {
-          return record && record.modelId;
-        }) : [];
+        var records = activeModelRateLimits(account && account.modelRateLimits);
         if (!records.length) return;
         var rawAccountName = String(account.nickname || account.phone || account.uin || account.uid || '未命名账号');
         var accountName = state.mask ? maskAccountName(rawAccountName) : rawAccountName;
         var rows = records.map(function (record) {
           var name = String(record.modelName || record.modelId || '未知模型');
-          var reset = record.resetAt ? Number(record.resetAt) : 0;
-          var resetText = reset && isFinite(reset) ? fmtDateTimeSeconds(reset) : wbsTranslateString('时间未知', WBS_LANGUAGE);
-          var remaining = reset && isFinite(reset) ? '（' + wbsTranslateString(fmtCreditExpiry(reset), WBS_LANGUAGE) + '）' : '';
-          return '<div class="wbs-model-rate-limit-summary-row"><b class="wbs-model-rate-limit-model">' + esc(name) + '</b><span class="wbs-model-rate-limit-reset-label">' + wbsTranslateString('预计解封', WBS_LANGUAGE) + '</span><b class="wbs-model-rate-limit-reset">' + esc(resetText + remaining) + '</b></div>';
+          var info = modelRateLimitResetInfo(record);
+          return '<div class="wbs-model-rate-limit-summary-row"><b class="wbs-model-rate-limit-model">' + esc(name) + '</b><span class="wbs-model-rate-limit-reset-label">' + wbsTranslateString('预计解封', WBS_LANGUAGE) + '</span><b class="wbs-model-rate-limit-reset">' + esc(info.text + info.remaining) + '</b></div>';
         }).join('');
         groups.push('<section class="wbs-model-rate-limit-account-group"><div class="wbs-model-rate-limit-account-head"><strong>' + esc(accountName) + '</strong><span>' + records.length + wbsTranslateString(' 个模型', WBS_LANGUAGE) + '</span></div>' + rows + '</section>');
       });
